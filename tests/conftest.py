@@ -38,10 +38,10 @@ def _make_chat_result_from_dict(obj: dict) -> MagicMock:
 
 @pytest_asyncio.fixture
 async def mock_openrouter(monkeypatch):
-    """Patch get_openrouter_client to return a controllable mock."""
+    """Patch get_llm_client to return a controllable mock."""
     mock_client = AsyncMock()
     monkeypatch.setattr(
-        "app.services.pr_review.get_openrouter_client",
+        "app.services.pr_review.get_llm_client",
         lambda: mock_client,
     )
     return mock_client

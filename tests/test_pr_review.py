@@ -84,7 +84,7 @@ async def test_truncation_when_hunks_exceed_limit(monkeypatch):
     mock_client.chat_completion = AsyncMock(
         return_value=_noop_result(),
     )
-    monkeypatch.setattr("app.services.pr_review.get_openrouter_client", lambda: mock_client)
+    monkeypatch.setattr("app.services.pr_review.get_llm_client", lambda: mock_client)
 
     hunks = [
         HunkInput(file_path=f"f{i}.py", hunk_index=0, patch_text="patch", start_line=1)
@@ -133,7 +133,7 @@ async def test_malformed_json_does_not_fail_batch(monkeypatch):
 
     mock_client = AsyncMock()
     mock_client.chat_completion = AsyncMock(side_effect=_side_effect)
-    monkeypatch.setattr("app.services.pr_review.get_openrouter_client", lambda: mock_client)
+    monkeypatch.setattr("app.services.pr_review.get_llm_client", lambda: mock_client)
 
     hunks = [
         HunkInput(file_path="a.py", hunk_index=0, patch_text="patch", start_line=1),
@@ -171,7 +171,7 @@ async def test_only_has_issue_true_in_results(monkeypatch):
     ]
     mock_client = AsyncMock()
     mock_client.chat_completion = AsyncMock(side_effect=results_sequence)
-    monkeypatch.setattr("app.services.pr_review.get_openrouter_client", lambda: mock_client)
+    monkeypatch.setattr("app.services.pr_review.get_llm_client", lambda: mock_client)
 
     hunks = [
         HunkInput(file_path=f"f{i}.py", hunk_index=0, patch_text="patch", start_line=1)
@@ -208,7 +208,7 @@ async def test_suggested_fix_passed_through(monkeypatch):
         "explanation": "Missing null guard",
         "suggested_fix": "if x is None: return 0",
     }))
-    monkeypatch.setattr("app.services.pr_review.get_openrouter_client", lambda: mock_client)
+    monkeypatch.setattr("app.services.pr_review.get_llm_client", lambda: mock_client)
 
     hunks = [HunkInput(file_path="src/a.py", hunk_index=0, patch_text="patch", start_line=5)]
     request = ReviewRequest(repo_full_name="r/p", pr_number=1, hunks=hunks)

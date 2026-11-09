@@ -9,9 +9,9 @@ from app.schemas.review import (
     ReviewRequest,
     ReviewResponse,
 )
-from app.services.openrouter import (
-    OpenRouterError,
-    get_openrouter_client,
+from app.services.llm import (
+    LLMError,
+    get_llm_client,
     parse_json_object,
 )
 
@@ -55,7 +55,7 @@ def _parse_review_json(raw: str) -> dict[str, Any] | None:
     """
     try:
         obj = parse_json_object(raw)
-    except OpenRouterError:
+    except LLMError:
         logger.warning("LLM review response is not valid JSON: %s", raw[:200])
         return None
     if not _LLM_FIELDS <= obj.keys():
@@ -70,7 +70,6 @@ def _parse_review_json(raw: str) -> dict[str, Any] | None:
 async def _review_single_hunk(
     hunk: HunkInput,
     *,
-    model: str,
     semaphore: asyncio.Semaphore,
 ) -> HunkReviewResult | None:
     """Review one hunk. Returns ``None`` on parse failure or has_issue=false."""
@@ -81,16 +80,16 @@ async def _review_single_hunk(
     )
     async with semaphore:
         try:
-            client = get_openrouter_client()
+            client = get_llm_client()
             result = await client.chat_completion(
-                model=model,
+                model=client.fast_model,
                 messages=[
                     {"role": "system", "content": _REVIEW_SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
                 ],
                 timeout=30.0,
             )
-        except (OpenRouterError, Exception) as exc:
+        except Exception as exc:
             logger.warning("LLM review failed for %s#%d: %s", hunk.file_path, hunk.hunk_index, exc)
             return None
 
@@ -124,7 +123,6 @@ async def review_hunks(request: ReviewRequest) -> ReviewResponse:
     tasks = [
         _review_single_hunk(
             hunk,
-            model=settings.openrouter_model,
             semaphore=semaphore,
         )
         for hunk in hunks

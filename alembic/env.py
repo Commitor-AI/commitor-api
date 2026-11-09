@@ -7,7 +7,7 @@ from dotenv import dotenv_values
 from sqlalchemy import create_engine, pool
 
 from app.database import Base
-from app.models import ApiKey, User
+from app.models import ApiKey, SplitPlan, User
 
 config = context.config
 if config.config_file_name is not None:

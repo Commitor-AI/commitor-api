@@ -14,11 +14,11 @@ from app.schemas.analyze import (
     ModelTier,
     PartialFile,
 )
-from app.services.openrouter import (
+from app.services.llm import (
     ChatResult,
-    OpenRouterError,
+    LLMError,
     assistant_message,
-    get_openrouter_client,
+    get_llm_client,
 )
 
 logger = logging.getLogger(__name__)
@@ -660,13 +660,13 @@ def _validate_partition(groups: list[ChangeGroup], files: list[str]) -> str | No
     return None
 
 
-async def _suggest_branch_name(diff: str, settings: Settings) -> str | None:
+async def _suggest_branch_name(diff: str) -> str | None:
     """One focused fast-model call that returns a kebab-case branch name."""
-    client = get_openrouter_client()
     user_prompt = diff if len(diff) <= 200_000 else diff[:200_000]
     try:
+        client = get_llm_client()
         result = await client.chat_completion(
-            model=settings.openrouter_model,
+            model=client.fast_model,
             messages=[
                 {"role": "system", "content": _BRANCH_SYSTEM_PROMPT},
                 {"role": "user", "content": "Diff:\n" + user_prompt},
@@ -676,7 +676,7 @@ async def _suggest_branch_name(diff: str, settings: Settings) -> str | None:
         if not raw:
             raw = result.raw_content
         return _clean_branch_name(raw)
-    except (OpenRouterError, ValueError) as exc:
+    except (LLMError, ValueError) as exc:
         logger.warning("branch name suggestion failed (%s)", exc)
         return None
 
@@ -700,7 +700,7 @@ async def _rewrite_generic_messages(
         if not _generic_messages(retry_groups):
             return retry_groups
         logger.warning("rewritten messages still vague; keeping original grouping")
-    except (OpenRouterError, ValueError) as exc:
+    except (LLMError, ValueError) as exc:
         logger.warning("commit-message rewrite pass failed (%s); keeping original", exc)
     return groups
 
@@ -712,7 +712,7 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
     # "branch" mode only needs a single focused call that returns a
     # suggested branch name — no grouping, no escalation chain.
     if payload.mode == "branch":
-        name = await _suggest_branch_name(payload.diff, settings)
+        name = await _suggest_branch_name(payload.diff)
         return AnalyzeResponse(
             groups=[],
             confidence=1.0,
@@ -731,13 +731,21 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
         )
         return local_response
 
-    client = get_openrouter_client()
+    try:
+        client = get_llm_client()
+    except LLMError as exc:
+        logger.error("LLM provider is not configured: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Diff analysis is temporarily unavailable, please retry",
+        ) from exc
+
     user_prompt = payload.diff if payload.context is None else f"Context: {payload.context}\n\nDiff:\n{payload.diff}"
 
     fast_result: ChatResult | None = None
     try:
         fast_result = await client.chat_completion(
-            model=settings.openrouter_model,
+            model=client.fast_model,
             messages=[
                 {"role": "system", "content": _FAST_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
@@ -750,7 +758,7 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
         elif confidence >= settings.analyze_confidence_threshold:
             groups = await _rewrite_generic_messages(
                 client,
-                settings.openrouter_model,
+                client.fast_model,
                 groups,
                 base_messages=[
                     {"role": "system", "content": _FAST_SYSTEM_PROMPT},
@@ -769,7 +777,7 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
                 time.monotonic() - started,
             )
             return AnalyzeResponse(groups=groups, confidence=confidence, model_tier=ModelTier.fast)
-    except (OpenRouterError, ValueError) as exc:
+    except (LLMError, ValueError) as exc:
         logger.warning("fast model pass failed (%s), escalating to reasoning model", exc)
 
     try:
@@ -804,7 +812,7 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
                         "repaired reasoning partition still invalid (%s); keeping best effort",
                         repaired_err,
                     )
-            except (OpenRouterError, ValueError) as exc:
+            except (LLMError, ValueError) as exc:
                 logger.warning("partition correction turn failed (%s)", exc)
 
         recheck = None
@@ -852,7 +860,7 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
                     reasoning_result = fix
                 else:
                     logger.warning("rewritten reasoning messages still vague; keeping verdict")
-            except (OpenRouterError, ValueError) as exc:
+            except (LLMError, ValueError) as exc:
                 logger.warning("commit-message rewrite turn failed (%s); keeping verdict", exc)
 
         logger.info(
@@ -868,7 +876,7 @@ async def analyze_diff(payload: AnalyzeRequest, settings: Settings | None = None
             time.monotonic() - started,
         )
         return AnalyzeResponse(groups=groups, confidence=confidence, model_tier=ModelTier.reasoning)
-    except (OpenRouterError, ValueError) as exc:
+    except (LLMError, ValueError) as exc:
         logger.error("reasoning model escalation failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

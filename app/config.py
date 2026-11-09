@@ -14,6 +14,27 @@ class Settings(BaseSettings):
     signup_rate_limit: int = 5
     rate_limit_window_seconds: int = 300
 
+    # Which OpenAI-compatible chat-completions provider to call.
+    # "snowflake" uses the Snowflake Cortex REST API; "openrouter" is the
+    # previous provider and remains available as a fallback.
+    llm_provider: str = "snowflake"
+
+    # --- Snowflake Cortex ---
+    # Account identifier (`myorg-myaccount`) or full host
+    # (`myorg-myaccount.snowflakecomputing.com`). Set `snowflake_base_url`
+    # to override the derived `https://<host>/api/v2/cortex/v1` endpoint.
+    snowflake_account: str = ""
+    snowflake_base_url: str = ""
+    snowflake_pat: str = ""
+    # PROGRAMMATIC_ACCESS_TOKEN for a PAT, KEYPAIR_JWT for key-pair auth,
+    # or OAUTH. Leave empty to let Snowflake detect the token type.
+    snowflake_token_type: str = "PROGRAMMATIC_ACCESS_TOKEN"
+    snowflake_model: str = "claude-haiku-4-5"
+    snowflake_reasoning_model: str = "claude-sonnet-4-6"
+    snowflake_timeout_seconds: float = 45.0
+    snowflake_reasoning_timeout_seconds: float = 90.0
+
+    # --- OpenRouter (alternative provider) ---
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "cohere/north-mini-code:free"
@@ -30,6 +51,9 @@ class Settings(BaseSettings):
     # PR review — max hunks the /review endpoint will process per request.
     # Hunks beyond this cap are dropped with truncated=true in the response.
     max_hunks_per_review: int = 60
+
+    # How long a PR split-plan code stays redeemable by `commitor apply`.
+    split_plan_ttl_hours: int = 168
 
     # Comma-separated list of emails that the backend trusts as verified
     # admins. Membership here is the *source of truth* for admin status —
