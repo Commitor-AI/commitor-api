@@ -14,7 +14,7 @@ def upgrade() -> None:
             "strict",
             sa.Boolean(),
             nullable=False,
-            server_default=sa.text("1"),
+            server_default=sa.text("true"),
         ),
     )
     op.add_column(
@@ -23,7 +23,7 @@ def upgrade() -> None:
             "enable_pr_review",
             sa.Boolean(),
             nullable=False,
-            server_default=sa.text("1"),
+            server_default=sa.text("true"),
         ),
     )
 
