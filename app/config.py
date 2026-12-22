@@ -34,6 +34,14 @@ class Settings(BaseSettings):
     snowflake_timeout_seconds: float = 45.0
     snowflake_reasoning_timeout_seconds: float = 90.0
 
+    # --- Amazon Bedrock ---
+    aws_region: str = "us-east-1"
+    bedrock_model: str = "google.gemma-3-27b-it"
+    bedrock_reasoning_model: str = "google.gemma-3-27b-it"
+    bedrock_timeout_seconds: float = 60.0
+    bedrock_reasoning_timeout_seconds: float = 120.0
+    bedrock_reasoning_budget_tokens: int = 10000
+
     # --- OpenRouter (alternative provider) ---
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"

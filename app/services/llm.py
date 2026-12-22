@@ -6,7 +6,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import boto3
 import httpx
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import Settings, get_settings
 
@@ -17,7 +20,7 @@ _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$")
 # Providers whose chat-completions endpoint speaks the OpenAI wire format.
 # Snowflake Cortex exposes it at
 # https://<account>.snowflakecomputing.com/api/v2/cortex/v1.
-_SUPPORTED_PROVIDERS = ("snowflake", "openrouter")
+_SUPPORTED_PROVIDERS = ("snowflake", "openrouter", "bedrock")
 
 
 class LLMError(Exception):
@@ -78,14 +81,57 @@ def _snowflake_base_url(settings: Settings) -> str:
     return f"{url}/api/v2/cortex/v1"
 
 
-class LLMClient:
-    """Small OpenAI-compatible client for Snowflake Cortex and OpenRouter.
+def _to_bedrock_messages(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert internal messages to Bedrock Converse format.
 
-    Both providers accept ``POST /chat/completions`` with the same request
-    and response shape. Snowflake additionally needs a PAT (or JWT) and an
-    ``X-Snowflake-Authorization-Token-Type`` header, and does not understand
-    OpenRouter's ``reasoning`` request field or its ``reasoning_details``
-    message extension.
+    Returns (system_blocks, conversation_messages) with consecutive
+    same-role messages merged so the list always alternates roles.
+    """
+    system_blocks: list[dict[str, Any]] = []
+    conversation: list[dict[str, Any]] = []
+
+    for msg in messages:
+        role = msg["role"]
+        if role == "system":
+            system_blocks.append({"text": msg["content"]})
+        elif role == "user":
+            conversation.append({
+                "role": "user",
+                "content": [{"text": msg["content"]}],
+            })
+        elif role == "assistant":
+            content_blocks: list[dict[str, Any]] = []
+            for detail in msg.get("reasoning_details", []):
+                if detail.get("type") == "thinking" and detail.get("thinking"):
+                    content_blocks.append({
+                        "reasoningContent": {
+                            "reasoningText": {"text": detail["thinking"]}
+                        }
+                    })
+            content_blocks.append({"text": msg["content"]})
+            conversation.append({
+                "role": "assistant",
+                "content": content_blocks,
+            })
+
+    merged: list[dict[str, Any]] = []
+    for msg in conversation:
+        if merged and merged[-1]["role"] == msg["role"]:
+            merged[-1]["content"].extend(msg["content"])
+        else:
+            merged.append(msg)
+
+    return system_blocks, merged
+
+
+class LLMClient:
+    """Multi-provider LLM client supporting Snowflake Cortex, OpenRouter,
+    and Amazon Bedrock.
+
+    Snowflake and OpenRouter use the OpenAI-compatible ``/chat/completions``
+    wire format over httpx. Bedrock uses the boto3 Converse API.
     """
 
     def __init__(self, settings: Settings | None = None) -> None:
@@ -96,6 +142,9 @@ class LLMClient:
                 f"Unsupported LLM_PROVIDER {self._settings.llm_provider!r}; "
                 f"expected one of {', '.join(_SUPPORTED_PROVIDERS)}"
             )
+
+        self._http: httpx.AsyncClient | None = None
+        self._bedrock: Any | None = None
 
         if self._provider == "snowflake":
             if not self._settings.snowflake_pat:
@@ -115,6 +164,25 @@ class LLMClient:
             self._reasoning_timeout = (
                 self._settings.snowflake_reasoning_timeout_seconds
             )
+            self._http = httpx.AsyncClient(base_url=base_url, headers=headers)
+        elif self._provider == "bedrock":
+            boto_config = BotoConfig(
+                read_timeout=int(self._settings.bedrock_reasoning_timeout_seconds),
+                connect_timeout=10,
+                retries={"max_attempts": 2, "mode": "adaptive"},
+            )
+            self._bedrock = boto3.client(
+                "bedrock-runtime",
+                region_name=self._settings.aws_region,
+                config=boto_config,
+            )
+            self._label = "Bedrock"
+            self.fast_model = self._settings.bedrock_model
+            self.reasoning_model = self._settings.bedrock_reasoning_model
+            self._timeout = self._settings.bedrock_timeout_seconds
+            self._reasoning_timeout = (
+                self._settings.bedrock_reasoning_timeout_seconds
+            )
         else:
             if not self._settings.openrouter_api_key:
                 raise LLMError("OPENROUTER_API_KEY is not configured")
@@ -130,15 +198,15 @@ class LLMClient:
             self._reasoning_timeout = (
                 self._settings.openrouter_reasoning_timeout_seconds
             )
-
-        self._http = httpx.AsyncClient(base_url=base_url, headers=headers)
+            self._http = httpx.AsyncClient(base_url=base_url, headers=headers)
 
     @property
     def provider(self) -> str:
         return self._provider
 
     async def aclose(self) -> None:
-        await self._http.aclose()
+        if self._http:
+            await self._http.aclose()
 
     @staticmethod
     def _describe(exc: Exception) -> str:
@@ -185,6 +253,102 @@ class LLMClient:
             f"({self._describe(last_exc)})"
         ) from last_exc
 
+    def _bedrock_invoke(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        reasoning_enabled: bool = False,
+    ) -> dict[str, Any]:
+        system_blocks, bedrock_messages = _to_bedrock_messages(messages)
+        kwargs: dict[str, Any] = {
+            "modelId": model,
+            "messages": bedrock_messages,
+        }
+        if system_blocks:
+            kwargs["system"] = system_blocks
+        if reasoning_enabled:
+            kwargs["additionalModelRequestFields"] = {
+                "thinking": {
+                    "type": "enabled",
+                    "budget_tokens": self._settings.bedrock_reasoning_budget_tokens,
+                }
+            }
+        return self._bedrock.converse(**kwargs)
+
+    async def _chat_completion_bedrock(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        reasoning_enabled: bool = False,
+        timeout: float | None = None,
+    ) -> ChatResult:
+        effective_timeout = timeout or self._timeout
+        started = time.monotonic()
+        try:
+            response = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._bedrock_invoke,
+                    model=model,
+                    messages=messages,
+                    reasoning_enabled=reasoning_enabled,
+                ),
+                timeout=effective_timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise LLMTimeoutError(
+                f"Bedrock request timed out after {effective_timeout}s"
+            ) from exc
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            raise LLMError(f"Bedrock error ({code}): {exc}") from exc
+        except BotoCoreError as exc:
+            raise LLMError(f"Bedrock request failed: {exc}") from exc
+
+        output = response.get("output", {})
+        message = output.get("message", {})
+        content_blocks = message.get("content", [])
+
+        raw_content = ""
+        reasoning_text = None
+        reasoning_details: list[dict[str, Any]] = []
+
+        for block in content_blocks:
+            if "text" in block:
+                raw_content = block["text"]
+            elif "reasoningContent" in block:
+                thinking = (
+                    block["reasoningContent"]
+                    .get("reasoningText", {})
+                    .get("text", "")
+                )
+                if thinking:
+                    reasoning_text = thinking
+                    reasoning_details.append({
+                        "type": "thinking",
+                        "thinking": thinking,
+                    })
+
+        if not raw_content:
+            raise LLMResponseError(
+                f"No text content in Bedrock response: {content_blocks}"
+            )
+
+        usage_raw = response.get("usage", {})
+        return ChatResult(
+            content=parse_json_object(raw_content),
+            raw_content=raw_content,
+            model=model,
+            reasoning=reasoning_text,
+            reasoning_details=reasoning_details,
+            usage={
+                "prompt_tokens": usage_raw.get("inputTokens"),
+                "completion_tokens": usage_raw.get("outputTokens"),
+            },
+            latency_seconds=time.monotonic() - started,
+        )
+
     async def chat_completion(
         self,
         *,
@@ -193,6 +357,14 @@ class LLMClient:
         reasoning_enabled: bool = False,
         timeout: float | None = None,
     ) -> ChatResult:
+        if self._provider == "bedrock":
+            return await self._chat_completion_bedrock(
+                model=model,
+                messages=messages,
+                reasoning_enabled=reasoning_enabled,
+                timeout=timeout,
+            )
+
         payload: dict[str, Any] = {
             "model": model,
             "messages": self._prepare_messages(messages),
@@ -218,7 +390,6 @@ class LLMClient:
             ) from exc
 
         if isinstance(raw_content, list):
-            # Some OpenAI-compatible providers return content parts.
             raw_content = "".join(
                 part.get("text", "")
                 for part in raw_content
