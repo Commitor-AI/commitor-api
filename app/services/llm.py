@@ -6,10 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-import boto3
 import httpx
-from botocore.config import Config as BotoConfig
-from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import Settings, get_settings
 
@@ -166,6 +163,9 @@ class LLMClient:
             )
             self._http = httpx.AsyncClient(base_url=base_url, headers=headers)
         elif self._provider == "bedrock":
+            import boto3
+            from botocore.config import Config as BotoConfig
+
             boto_config = BotoConfig(
                 read_timeout=int(self._settings.bedrock_reasoning_timeout_seconds),
                 connect_timeout=10,
@@ -300,11 +300,15 @@ class LLMClient:
             raise LLMTimeoutError(
                 f"Bedrock request timed out after {effective_timeout}s"
             ) from exc
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code", "")
-            raise LLMError(f"Bedrock error ({code}): {exc}") from exc
-        except BotoCoreError as exc:
-            raise LLMError(f"Bedrock request failed: {exc}") from exc
+        except Exception as exc:
+            from botocore.exceptions import BotoCoreError, ClientError
+
+            if isinstance(exc, ClientError):
+                code = exc.response.get("Error", {}).get("Code", "")
+                raise LLMError(f"Bedrock error ({code}): {exc}") from exc
+            if isinstance(exc, BotoCoreError):
+                raise LLMError(f"Bedrock request failed: {exc}") from exc
+            raise
 
         output = response.get("output", {})
         message = output.get("message", {})
